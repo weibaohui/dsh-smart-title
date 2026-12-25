@@ -211,14 +211,23 @@ test('resolveRouteOverride: 成对生效、半配对视为未提供、空缺为 
 
 // ── 端到端（mock ctx）：turn/end → refresh，钉住/排除路径不 refresh ────────
 
-function makeMockCtx({ titleSource = 'fallback', titleText = '旧标题', session, rejection } = {}) {
+function makeMockCtx(options = {}) {
+  const { titleSource = 'fallback', titleText = '旧标题', session, rejection, mode = 'legacy' } = options
   const effects = []
   const registered = []
   let eventHandler = null
   const refreshCalls = []
+  const authCalls = { requestRejection: 0, admit: 0 }
+  const defaultConnection = mode === 'new'
+    ? {
+        requestRejection: () => { authCalls.requestRejection += 1; return 403 },
+        admit: () => { authCalls.admit += 1; return { rejection: 403 } },
+      }
+    : {
+        requestRejection: () => { authCalls.requestRejection += 1; return rejection },
+      }
   const ctx = {
     logger: { info() {}, warn() {} },
-    connection: { requestRejection: () => rejection },
     settings: {
       register(ns, schema, opts) {
         // 模拟真实 settings 服务：base 可被 update（深合并在宿主侧，平键直接覆盖）
@@ -249,7 +258,10 @@ function makeMockCtx({ titleSource = 'fallback', titleText = '旧标题', sessio
       effects.push({ ret: fn(), label })
     }
   }
-  return { ctx, effects, registered, getHandler: () => eventHandler, refreshCalls }
+  // 显式传入 connection: undefined 要真正覆盖「connection 缺失」分支。
+  if (Object.prototype.hasOwnProperty.call(options, 'connection')) ctx.connection = options.connection
+  else ctx.connection = defaultConnection
+  return { ctx, effects, registered, getHandler: () => eventHandler, refreshCalls, authCalls }
 }
 
 function loadApply() {
@@ -689,4 +701,174 @@ test('every route sits behind the connection trust fence', async () => {
   const res = { statusCode: null, code: null, body: null, writeHead(c) { this.statusCode = c; this.code = c }, end(b) { this.body = b } }
   await handler({ method: 'GET', url: '/dsh-smart-title/api/status', headers: {} }, res)
   assert.equal(res.statusCode, 401, 'unauthenticated status read is refused')
+})
+
+// ── DSH 0.3 宿主鉴权契约（issue #3）──────────────────────────────────────
+
+const ownerPeer = () => ({ principal: { kind: 'owner' }, signal: new AbortController().signal })
+
+async function setupApi(options = {}) {
+  const apply = loadApply()
+  const session = { id: 's-api-fence', header: {} }
+  const mock = makeMockCtx({ session, ...options })
+  const apiRegisters = []
+  mock.ctx.webServer = { register(h) { apiRegisters.push(h); return () => {} } }
+  await apply(mock.ctx, {})
+  assert.equal(apiRegisters.length, 1)
+  return { ...mock, route: apiRegisters[0] }
+}
+
+async function callApi(route, { method = 'GET', url = '/dsh-smart-title/api/status', body, mode = 'legacy', peer } = {}) {
+  const res = makeRes()
+  const req = makeReq(method, url, body)
+  if (mode === 'new') await route.handler(req, res, peer)
+  else await route.handler(req, res)
+  const headers = {}
+  for (const [k, v] of Object.entries(res.headers || {})) headers[k.toLowerCase()] = v
+  let payload
+  if (res.body) {
+    try { payload = JSON.parse(res.body) } catch { /* 非 JSON 响应由原始体断言负责 */ }
+  }
+  return { status: res.code, headers, body: res.body, payload }
+}
+
+function assertJsonError(res, status, pattern) {
+  assert.equal(res.status, status)
+  assert.match(res.headers['content-type'] || '', /^application\/json/)
+  assert.match(res.headers['cache-control'] || '', /no-store/)
+  assert.notEqual(res.body, '', '拒绝响应必须是非空 JSON')
+  assert.ok(res.payload && typeof res.payload === 'object', '拒绝响应必须是 JSON 对象')
+  assert.equal(typeof res.payload.error, 'string')
+  assert.ok(res.payload.error.length > 0)
+  if (pattern) assert.match(res.payload.error, pattern)
+}
+
+test('新宿主：路由声明 auth required，owner peer 放行且不调用旧 connection API', async () => {
+  const env = await setupApi({ mode: 'new' })
+  assert.equal(env.route.auth, 'required')
+  assert.equal(env.route.path, '/dsh-smart-title/api')
+  const res = await callApi(env.route, { mode: 'new', peer: ownerPeer() })
+  assert.equal(res.status, 200)
+  assert.match(res.headers['content-type'] || '', /^application\/json/)
+  assert.equal(res.payload.armed, true)
+  assert.deepEqual(env.authCalls, { requestRejection: 0, admit: 0 })
+})
+
+test('新宿主：无 peer / 非 owner / 已中止 peer 返回非空 JSON 403/401', async () => {
+  const env = await setupApi({ mode: 'new' })
+  const cases = [
+    { peer: undefined, status: 403, pattern: /peer/i },
+    { peer: null, status: 403, pattern: /peer/i },
+    { peer: {}, status: 403, pattern: /owner/i },
+    { peer: { principal: { kind: 'user' } }, status: 403, pattern: /owner/i },
+    { peer: { principal: { kind: 'owner' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+  ]
+  for (const item of cases) {
+    const res = await callApi(env.route, { mode: 'new', peer: item.peer })
+    assertJsonError(res, item.status, item.pattern)
+  }
+  assert.deepEqual(env.authCalls, { requestRejection: 0, admit: 0 })
+})
+
+test('新宿主：peer 属性 getter 抛错时 fail-closed 403 JSON', async () => {
+  const env = await setupApi({ mode: 'new' })
+  const cases = [
+    { get principal() { throw new Error('principal getter exploded') } },
+    { principal: { kind: 'owner' }, get signal() { throw new Error('signal getter exploded') } },
+    { get principal() { return { get kind() { throw new Error('kind getter exploded') } } } },
+  ]
+  for (const peer of cases) {
+    const res = await callApi(env.route, { mode: 'new', peer })
+    assertJsonError(res, 403, /peer|owner/i)
+  }
+})
+
+test('新宿主：connection getter 抛错也不影响 owner peer 放行', async () => {
+  const env = await setupApi({ mode: 'new' })
+  Object.defineProperty(env.ctx, 'connection', {
+    configurable: true,
+    get() { throw new Error('connection getter exploded') },
+  })
+  const res = await callApi(env.route, { mode: 'new', peer: ownerPeer() })
+  assert.equal(res.status, 200)
+  assert.equal(res.payload.armed, true)
+})
+
+test('旧宿主：requestRejection 状态码保留且拒绝返回非空 JSON', async () => {
+  for (const status of [401, 403, 503]) {
+    const env = await setupApi({ rejection: status })
+    const res = await callApi(env.route)
+    assertJsonError(res, status, status === 401 ? /unauthorized/i : status === 503 ? /unavailable/i : /forbidden/i)
+    assert.deepEqual(env.authCalls, { requestRejection: 1, admit: 0 })
+  }
+  const allowed = await setupApi({ rejection: undefined })
+  const ok = await callApi(allowed.route)
+  assert.equal(ok.status, 200)
+  assert.deepEqual(allowed.authCalls, { requestRejection: 1, admit: 0 })
+})
+
+test('旧宿主：null/非法的 requestRejection 返回值回落 403 而非放行', async () => {
+  for (const rejection of [null, true, 302, 600, 'denied', 0, NaN]) {
+    const env = await setupApi({ rejection })
+    const res = await callApi(env.route)
+    assertJsonError(res, 403, /forbidden/i)
+  }
+})
+
+test('旧宿主：仅有 admit() 无 requestRejection 时 fail-closed 403', async () => {
+  const env = await setupApi({ connection: { admit: () => ({}) } })
+  const res = await callApi(env.route)
+  assertJsonError(res, 403, /peer/i)
+})
+
+test('旧宿主：connection 缺失或无鉴权 API 时放行', async () => {
+  for (const connection of [undefined, null, {}, { requestRejection: 'not-a-function' }]) {
+    const env = await setupApi({ connection })
+    const res = await callApi(env.route)
+    assert.equal(res.status, 200)
+    assert.equal(res.payload.armed, true)
+  }
+})
+
+test('旧宿主：connection 访问抛错或 requestRejection 抛错时 fail-closed 403 JSON', async () => {
+  const throwingCall = await setupApi({
+    connection: { requestRejection: () => { throw new Error('trust service exploded') } },
+  })
+  assertJsonError(await callApi(throwingCall.route), 403, /trust check failed/i)
+
+  const throwingGetter = await setupApi({})
+  Object.defineProperty(throwingGetter.ctx, 'connection', {
+    configurable: true,
+    get() { throw new Error('connection getter exploded') },
+  })
+  assertJsonError(await callApi(throwingGetter.route), 403, /trust check failed/i)
+})
+
+test('旧宿主：requestRejection / admit getter 抛错时 fail-closed 403 JSON', async () => {
+  const throwingRequestRejection = await setupApi({
+    connection: {
+      get requestRejection() { throw new Error('requestRejection getter exploded') },
+    },
+  })
+  assertJsonError(await callApi(throwingRequestRejection.route), 403, /trust check failed/i)
+
+  const throwingAdmit = await setupApi({
+    connection: {
+      requestRejection: undefined,
+      get admit() { throw new Error('admit getter exploded') },
+    },
+  })
+  assertJsonError(await callApi(throwingAdmit.route), 403, /trust check failed/i)
+})
+
+test('旧宿主：requestRejection 可用时不读取 admit getter', async () => {
+  const env = await setupApi({
+    connection: {
+      requestRejection: () => undefined,
+      get admit() { throw new Error('admit getter exploded') },
+    },
+  })
+  const res = await callApi(env.route)
+  assert.equal(res.status, 200)
+  assert.equal(res.payload.armed, true)
 })

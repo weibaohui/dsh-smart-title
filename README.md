@@ -52,6 +52,7 @@ dsh plugin --profile web add @weibaohui/dsh-smart-title -w
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
+| 0.2.0 | 0.3.0-rc.4 | 2026-12-25 修复 issue #3：适配 DSH 0.3 宿主鉴权契约——路由声明 `auth: 'required'`，新宿主校验 owner peer（无/非 owner 403、中止 401、peer 属性读取异常 403，均返回非空 JSON），旧宿主保留 `connection.requestRejection` 回退（仅 `undefined` 放行，400–599 状态码保留，非法值/null 回落 403），新宿主路径不触碰 `connection` API；已在 @deepseek-ai/dsh@0.3.0-rc.4 隔离实例真机验证 API 200/401/403 与浏览器设置页 |
 | 0.1.8 | 0.1.7-rc.2 | 当前版本；修复降级路径 Config 导出 null——宿主 settings schema() 不排除 null，会炸 settings.describe() 拖垮整份设置文档（同 dsh-continue#4） |
 | 0.1.5 | 0.1.7-rc.2 | 修复宿主将 volatile 字段物化为 {} 导致的设置毒化（saneConfigValues 清洗 + 移除 Config 兼容字符串字段） |
 | 0.1.4 | 0.1.7-rc.2 | 适配 0.1.7 settings 模型（导出 volatile `Config`，`ctx.settings.update` 持久化），面板改动重启不再丢失 |
